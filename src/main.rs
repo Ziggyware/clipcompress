@@ -61,7 +61,7 @@ const CHAR_CLASS: [u8; 256] = {
 };
 
 #[cfg(windows)]
-mod win32_clip {
+mod win32_sys {
     use std::ffi::c_void;
     use std::io;
     use std::ptr;
@@ -71,6 +71,7 @@ mod win32_clip {
     const CF_UNICODETEXT: u32 = 13;
     const GMEM_MOVEABLE: u32 = 0x0002;
     const GMEM_ZEROINIT: u32 = 0x0040;
+    const CP_UTF8: u32 = 65001;
 
     #[link(name = "user32")]
     extern "system" {
@@ -87,6 +88,44 @@ mod win32_clip {
         fn GlobalLock(hmem: *mut c_void) -> *mut c_void;
         fn GlobalUnlock(hmem: *mut c_void) -> i32;
         fn GlobalFree(hmem: *mut c_void) -> *mut c_void;
+        fn GetConsoleCP() -> u32;
+        fn GetConsoleOutputCP() -> u32;
+        fn SetConsoleCP(code_page_id: u32) -> i32;
+        fn SetConsoleOutputCP(code_page_id: u32) -> i32;
+    }
+
+    pub struct ConsoleUtf8Guard {
+        prev_in: u32,
+        prev_out: u32,
+    }
+
+    impl ConsoleUtf8Guard {
+        pub fn enable() -> Self {
+            unsafe {
+                let prev_in = GetConsoleCP();
+                let prev_out = GetConsoleOutputCP();
+                if prev_in != 0 && prev_in != CP_UTF8 {
+                    SetConsoleCP(CP_UTF8);
+                }
+                if prev_out != 0 && prev_out != CP_UTF8 {
+                    SetConsoleOutputCP(CP_UTF8);
+                }
+                Self { prev_in, prev_out }
+            }
+        }
+    }
+
+    impl Drop for ConsoleUtf8Guard {
+        fn drop(&mut self) {
+            unsafe {
+                if self.prev_in != 0 && self.prev_in != CP_UTF8 {
+                    SetConsoleCP(self.prev_in);
+                }
+                if self.prev_out != 0 && self.prev_out != CP_UTF8 {
+                    SetConsoleOutputCP(self.prev_out);
+                }
+            }
+        }
     }
 
     struct ClipboardGuard;
@@ -98,7 +137,7 @@ mod win32_clip {
         }
     }
 
-    // Exponential jitter-free bounded spin-sleep backoff (1ms -> 2ms -> 4ms, capped at 32ms total)
+    // Exponential bounded backoff (1ms -> 2ms -> 4ms cap, up to 32ms total)
     fn open_clipboard_retry() -> io::Result<ClipboardGuard> {
         let mut delay_ms = 1u64;
         for attempt in 0..10 {
@@ -290,7 +329,6 @@ fn can_start_js_regex(bytes: &[u8], last_sig_idx: Option<usize>) -> bool {
     if (CHAR_CLASS[b as usize] & CC_REGEX_PRE) != 0 {
         return true;
     }
-    // Check keyword immediately ending at `idx` (e.g., return /re/, typeof /re/, yield /re/, case /re/)
     if (CHAR_CLASS[b as usize] & CC_IDENT) != 0 {
         let mut start = idx;
         while start > 0 && (CHAR_CLASS[bytes[start - 1] as usize] & CC_IDENT) != 0 {
@@ -314,7 +352,6 @@ fn can_start_js_regex(bytes: &[u8], last_sig_idx: Option<usize>) -> bool {
     false
 }
 
-// Writes into reusable `out` scratchpad without allocating per file
 fn strip_ansi_and_comments_into(input: &str, lang: Lang, keep_comments: bool, out: &mut String) {
     out.clear();
     let bytes = input.as_bytes();
@@ -327,7 +364,6 @@ fn strip_ansi_and_comments_into(input: &str, lang: Lang, keep_comments: bool, ou
     while i < len {
         let b = bytes[i];
 
-        // Strip CSI ANSI escape sequences: ESC [ ... final_byte (0x40..=0x7E)
         if b == 0x1B && i + 1 < len && bytes[i + 1] == b'[' {
             if chunk_start < i {
                 out.push_str(&input[chunk_start..i]);
@@ -599,7 +635,6 @@ fn is_container_decl(trimmed: &str) -> bool {
     PREFIXES.iter().any(|p| trimmed.starts_with(p))
 }
 
-// String- & raw-string-aware brace-depth skeletonizer supporting multi-line signatures
 fn skeletonize_brace_lang_into(code: &str, lang: Lang, out: &mut String) {
     out.clear();
     let mut depth = 0i32;
@@ -676,7 +711,6 @@ fn skeletonize_brace_lang_into(code: &str, lang: Lang, out: &mut String) {
             container_depth = depth;
         }
 
-        // Keep top-level declarations, multi-line signatures before '{', container members, and closing braces
         let in_header_or_container = prev_depth <= container_depth;
         let closes_container =
             prev_depth == container_depth && depth < prev_depth && trimmed.starts_with('}');
@@ -791,12 +825,10 @@ fn parse_budget(spec: &str) -> Option<usize> {
     if let Some(num) = s.strip_suffix("kb").or_else(|| s.strip_suffix('k')) {
         num.parse::<usize>().ok().map(|v| v * 1024)
     } else if let Some(num) = s.strip_suffix('t') {
-        // ~4 bytes per LLM token
         num.parse::<usize>().ok().map(|v| v * 4)
     } else if let Some(num) = s.strip_suffix('b') {
         num.parse::<usize>().ok()
     } else {
-        // Bare numbers >= 1024 treated as bytes; smaller numbers treated as token counts
         s.parse::<usize>()
             .ok()
             .map(|v| if v >= 1024 { v } else { v * 4 })
@@ -837,12 +869,17 @@ fn parse_args() -> CliOpts {
                 }
             }
             _ => {
-                if let Some(rest) = norm.strip_prefix("target:").or_else(|| norm.strip_prefix("target=")) {
+                if let Some(rest) = norm
+                    .strip_prefix("target:")
+                    .or_else(|| norm.strip_prefix("target="))
+                {
                     opts.targets.push(rest.replace('\\', "/"));
-                } else if let Some(rest) = norm.strip_prefix("budget:").or_else(|| norm.strip_prefix("budget=")) {
+                } else if let Some(rest) = norm
+                    .strip_prefix("budget:")
+                    .or_else(|| norm.strip_prefix("budget="))
+                {
                     opts.budget_bytes = parse_budget(rest);
                 } else if !arg.starts_with(['-', '/']) {
-                    // Positional filters: `!pattern` excludes, `pattern` selects target (matching clipin)
                     let clean = arg.replace('\\', "/").to_ascii_lowercase();
                     if let Some(ex) = clean.strip_prefix('!') {
                         if !ex.is_empty() {
@@ -918,7 +955,13 @@ impl Scratch {
         }
     }
 
-    fn compact_segment(&mut self, text: &str, lang: Lang, skeletonize: bool, keep_comments: bool) -> &str {
+    fn compact_segment(
+        &mut self,
+        text: &str,
+        lang: Lang,
+        skeletonize: bool,
+        keep_comments: bool,
+    ) -> &str {
         strip_ansi_and_comments_into(text, lang, keep_comments, &mut self.a);
         let collapse_tabs = lang != Lang::Hash;
         if skeletonize && lang.is_brace_lang() {
@@ -931,7 +974,6 @@ impl Scratch {
     }
 }
 
-// Zero-copy line scanner directly over raw UTF-8 buffer (avoids whole-buffer String replacements)
 fn collect_line_bounds(bytes: &[u8]) -> Vec<(usize, usize)> {
     let mut bounds = Vec::with_capacity((bytes.len() / 36) + 16);
     let mut start = 0usize;
@@ -979,7 +1021,6 @@ fn process_payload(
     while i < bounds.len() {
         let line = line_at(i).trim_end();
 
-        // Multi-file `clipin` bundle entry: `path/to/file.ext` followed by ```` ```lang ````
         if i + 1 < bounds.len() {
             let next_trimmed = line_at(i + 1).trim_start();
             if next_trimmed.starts_with("```") && !line.is_empty() && !line.starts_with("```") {
@@ -1011,8 +1052,12 @@ fn process_payload(
                         } else {
                             ""
                         };
-                        let compacted_body =
-                            scratch.compact_segment(raw_slice, lang, skeletonize, opts.keep_comments);
+                        let compacted_body = scratch.compact_segment(
+                            raw_slice,
+                            lang,
+                            skeletonize,
+                            opts.keep_comments,
+                        );
 
                         if !out.is_empty() {
                             out.push('\n');
@@ -1051,7 +1096,6 @@ fn process_payload(
             }
         }
 
-        // Standalone fenced code block
         let trimmed = line.trim_start();
         if trimmed.starts_with("```") {
             let fence_ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
@@ -1109,7 +1153,6 @@ fn process_payload(
             }
         }
 
-        // Contiguous unfenced lines
         let plain_start = i;
         while i < bounds.len() {
             let cur = line_at(i).trim_start();
@@ -1155,47 +1198,58 @@ fn process_payload(
     }
 }
 
+fn read_input(opts: &CliOpts, stdin_tty: bool) -> io::Result<(String, bool)> {
+    if opts.force_clip {
+        #[cfg(windows)]
+        return Ok((win32_sys::read_text()?, true));
+        #[cfg(not(windows))]
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "clipboard mode is Windows-only; pass /stdio",
+        ));
+    }
+
+    if opts.force_stdio {
+        let mut buf = String::new();
+        io::stdin().read_to_string(&mut buf)?;
+        return Ok((buf, false));
+    }
+
+    if stdin_tty {
+        #[cfg(windows)]
+        return Ok((win32_sys::read_text()?, true));
+        #[cfg(not(windows))]
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "clipboard mode is Windows-only; pass /stdio",
+        ));
+    }
+
+    // Piped stdin: if upstream command (e.g. `clipin src/ | clipcompact`) wrote to clipboard
+    // and closed stdout with 0 bytes, automatically fall back to Win32 clipboard.
+    let mut buf = String::new();
+    io::stdin().read_to_string(&mut buf)?;
+    if buf.is_empty() {
+        #[cfg(windows)]
+        return Ok((win32_sys::read_text()?, true));
+    }
+    Ok((buf, false))
+}
+
 fn main() -> io::Result<()> {
+    #[cfg(windows)]
+    let _console_utf8 = win32_sys::ConsoleUtf8Guard::enable();
+
     let opts = parse_args();
     if opts.help {
         print_help();
         return Ok(());
     }
 
-    let use_clip_in = if opts.force_clip {
-        true
-    } else if opts.force_stdio {
-        false
-    } else {
-        io::stdin().is_terminal()
-    };
+    let stdin_tty = io::stdin().is_terminal();
+    let stdout_tty = io::stdout().is_terminal();
 
-    let use_clip_out = if opts.force_clip {
-        true
-    } else if opts.force_stdio {
-        false
-    } else {
-        io::stdout().is_terminal()
-    };
-
-    let raw = if use_clip_in {
-        #[cfg(windows)]
-        {
-            win32_clip::read_text()?
-        }
-        #[cfg(not(windows))]
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "clipboard mode is Windows-only; pass /stdio",
-            ));
-        }
-    } else {
-        let mut buf = String::new();
-        io::stdin().read_to_string(&mut buf)?;
-        buf
-    };
-
+    let (raw, read_from_clip) = read_input(&opts, stdin_tty)?;
     if raw.is_empty() {
         eprintln!("[clipcompact] empty input");
         return Ok(());
@@ -1205,7 +1259,6 @@ fn main() -> io::Result<()> {
     let mut scratch = Scratch::with_capacity(raw.len().min(65536));
     let mut compacted = String::with_capacity(raw.len());
 
-    // Tier 0: requested mode; Tier 2: budget-triggered full skeletonization fallback
     process_payload(&raw, &bounds, &opts, 0, &mut scratch, &mut compacted);
     let mut tier_used = 0u8;
     if let Some(budget) = opts.budget_bytes {
@@ -1232,10 +1285,18 @@ fn main() -> io::Result<()> {
         );
     }
 
-    if use_clip_out {
+    let write_to_clip = if opts.force_clip {
+        true
+    } else if opts.force_stdio {
+        false
+    } else {
+        stdout_tty || read_from_clip
+    };
+
+    if write_to_clip {
         #[cfg(windows)]
         {
-            win32_clip::write_text(&compacted)?;
+            win32_sys::write_text(&compacted)?;
         }
         #[cfg(not(windows))]
         {
